@@ -1,0 +1,290 @@
+diff --git a/config/constants.py b/config/constants.py
+index ede6eaa..f038d44 100644
+--- a/config/constants.py
++++ b/config/constants.py
+@@ -117,6 +117,8 @@ HORIZONTAL_MAX = 4500  # Maximum horizontal position (above the 4095 ADC ceiling
+ # Idle status arrives every 5 s. After a protocols-page leg-length step (0.5 s
+ # of motion), ask for one reading so the pressure display shows the new load.
+ LEG_LENGTH_STEP_STATUS_DELAY_MS = 700
++# FR is acknowledged when it starts. Allow the six-second firmware move to finish.
++LEG_LENGTH_RESET_TRAVEL_MS = 6500
+ 
+ # Movement Configuration
+ MOVEMENT_DELAY = 0.5  # seconds between movements
+@@ -128,6 +130,7 @@ DEFAULT_LATERAL_POSITION = 0  # degrees
+ DEFAULT_PRESSURE = 0  # pounds
+ 
+ # Protocol Configuration
++DEFAULT_PROTOCOL_MINUTES = 11
+ PROTOCOL_MAPPING = {
+     1: "AC1",
+     2: "AC2",
+diff --git a/main/kneespa.py b/main/kneespa.py
+index a75149b..fc891ff 100644
+--- a/main/kneespa.py
++++ b/main/kneespa.py
+@@ -46,6 +46,8 @@ from config.constants import (
+     HORIZONTAL_MIN,
+     HORIZONTAL_MAX,
+     LEG_LENGTH_STEP_STATUS_DELAY_MS,
++    LEG_LENGTH_RESET_TRAVEL_MS,
++    DEFAULT_PROTOCOL_MINUTES,
+     DEFAULT_AXIAL_POSITION,
+     DEFAULT_LATERAL_POSITION,
+     DEFAULT_HORIZONTAL_POSITION,
+@@ -573,6 +575,7 @@ class KneeSpa(QMainWindow):
+                 self.ui.forward_fast_extra_button, self.ui.reverse_fast_extra_button,
+                 self.ui.reset_extra_button,
+                 self.ui.forward_extra_protocol_button, self.ui.reverse_extra_protocol_button,
++                self.ui.reset_extra_protocol_button,
+                 # axial
+                 self.ui.forward_axial_flexion_button, self.ui.reverse_axial_flexion_button,
+                 self.ui.forward_fast_axial_flexion_button, self.ui.reverse_fast_axial_flexion_button,
+@@ -650,7 +653,8 @@ class KneeSpa(QMainWindow):
+                 return
+             # Re-check: the timer may fire after a protocol/reset has started
+             if (getattr(self, "_closing", False) or self.protocol_running or self.reset_in_progress
+-                or getattr(self, "_connecting", False)
++                    or "leg_reset" in self._pending_actions
++                    or getattr(self, "_connecting", False)
+                     or getattr(self, "_connection_check", None) is not None
+                     or getattr(self, "_reset_waiting", False)
+                     or self.config.validation_errors()):
+@@ -803,7 +807,7 @@ class KneeSpa(QMainWindow):
+             # Time display (LCD)
+             self.time_edit = self.findChild(QtWidgets.QLCDNumber, "time_edit")
+             if self.time_edit:
+-                self.time_edit.display(12)  # Default 12 minutes
++                self.time_edit.display(DEFAULT_PROTOCOL_MINUTES)
+ 
+             self.decrease_time = self.findChild(QtWidgets.QLabel, "decrease_time")
+             self.increase_time = self.findChild(QtWidgets.QLabel, "increase_time")
+@@ -900,12 +904,23 @@ class KneeSpa(QMainWindow):
+         self.protocol_timer = QTimer(self)
+         self.protocol_timer.timeout.connect(self.update_protocol_time)
+ 
++    def _selected_protocol_minutes(self) -> int:
++        """Read the selected duration for the countdown and the treatment worker."""
++        display = getattr(self, "time_edit", None)
++        if display is None:
++            return DEFAULT_PROTOCOL_MINUTES
++        try:
++            return int(display.value()) or DEFAULT_PROTOCOL_MINUTES
++        except (TypeError, ValueError, OverflowError, RuntimeError) as exc:
++            self.logger.warning("Could not read protocol duration, using %d minutes: %s",
++                                DEFAULT_PROTOCOL_MINUTES, exc)
++            return DEFAULT_PROTOCOL_MINUTES
++
+     def _update_timer_preview(self, value=None):
+         if self.protocol_start_time is None and hasattr(self, "timer_dialog"):
+-            duration = int(self.time_edit.value()) if self.time_edit is not None else 12
+             self.timer_dialog.protocol_start_time = None
+             self.timer_dialog.protocol_duration = None
+-            self.timer_dialog.update_time((duration or 12) * 60)
++            self.timer_dialog.update_time(self._selected_protocol_minutes() * 60)
+ 
+     def show_timer_dialog(self, state):
+         """The display follows its checkbox while the protocol page is open."""
+@@ -1263,6 +1278,7 @@ class KneeSpa(QMainWindow):
+         # Small steps on the protocols page, to take up slack before Start.
+         self.ui.forward_extra_protocol_button.clicked.connect(self.forward_protocol_leg_clicked)
+         self.ui.reverse_extra_protocol_button.clicked.connect(self.reverse_protocol_leg_clicked)
++        self.ui.reset_extra_protocol_button.clicked.connect(self.reset_extra_button_clicked)
+         self.axial_flexion_position = 0
+         self.horizontal_flexion_position = DEFAULT_HORIZONTAL_POSITION
+         self.lateral_flexion_position = 0
+@@ -1820,14 +1836,19 @@ class KneeSpa(QMainWindow):
+         GPIO.output(EXTRABACKWARD, GPIO.LOW)
+         self.loading_spinner.hide()
+ 
+-    def reverse_fast_button_clicked(self):
+-        """Handle reverse button press - fast speed."""
++    def reverse_fast_button_clicked(self) -> bool:
++        """Start a fast leg-length retraction and report whether the command was sent."""
+         self.loading_spinner.show()
+         self.disable_actuator_controls()
+-        self.arduino.send("FR")
++        if not self.arduino.send("FR"):
++            self.loading_spinner.hide()
++            self.enable_actuator_controls()
++            self._show_timed_error("Unable to retract leg length.")
++            return False
+         GPIO.output(EXTRAFORWARD, GPIO.LOW)
+         GPIO.output(EXTRABACKWARD, GPIO.HIGH)
+         self.loading_spinner.hide()
++        return True
+ 
+     def reset_extra_button_clicked(self):
+         """Reset leg length position."""
+@@ -1842,7 +1863,16 @@ class KneeSpa(QMainWindow):
+         GPIO.output(EXTRAFORWARD, GPIO.LOW)
+         GPIO.output(EXTRABACKWARD, GPIO.LOW)
+ 
+-        self._schedule_action("leg_reset", 3000, self.reverse_fast_button_clicked)
++        def finish_retraction() -> None:
++            if not self.actuator_command_in_progress:
++                self.enable_actuator_controls()
++
++        def retract() -> None:
++            if self.reverse_fast_button_clicked():
++                # DONE acknowledges FR immediately, before the timed retraction ends.
++                self._schedule_action("leg_reset", LEG_LENGTH_RESET_TRAVEL_MS, finish_retraction)
++
++        self._schedule_action("leg_reset", 3000, retract)
+         self.loading_spinner.hide()
+ 
+     def stop_leg_movement(self):
+@@ -2063,17 +2093,7 @@ class KneeSpa(QMainWindow):
+             if protocol not in ["1", "2", "3", "4"]:
+                 raise ValueError(f"Invalid protocol number: {protocol}")
+ 
+-            # Get duration in minutes from time_edit
+-            duration = 12  # Default to 12 minutes
+-            if hasattr(self, "time_edit") and self.time_edit is not None:
+-                try:
+-                    duration = int(self.time_edit.value())
+-                except Exception as e:
+-                    print(f"Error getting time value: {e}, using default 5 minutes")
+-
+-            if duration == 0:
+-                duration = 12  # Ensure we have a valid duration
+-
++            duration = self._selected_protocol_minutes()
+             print(f"Protocol duration: {duration} minutes")
+             self.protocol_duration = duration * 60  # Convert to seconds
+             self.protocol_start_time = None  # Countdown starts after the new baseline.
+diff --git a/main/ui/guis/kneespa.ui b/main/ui/guis/kneespa.ui
+index caa1867..cc8570a 100644
+--- a/main/ui/guis/kneespa.ui
++++ b/main/ui/guis/kneespa.ui
+@@ -3886,6 +3886,28 @@
+                    </property>
+                   </widget>
+                  </item>
++                 <item>
++                  <widget class="QPushButton" name="reset_extra_protocol_button">
++                   <property name="sizePolicy">
++                    <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
++                     <horstretch>0</horstretch>
++                     <verstretch>0</verstretch>
++                    </sizepolicy>
++                   </property>
++                   <property name="minimumSize">
++                    <size>
++                     <width>96</width>
++                     <height>60</height>
++                    </size>
++                   </property>
++                   <property name="text">
++                    <string>Reset</string>
++                   </property>
++                   <property name="accessibleName">
++                    <string>Reset leg length</string>
++                   </property>
++                  </widget>
++                 </item>
+                  <item>
+                   <spacer name="horizontalSpacer_7">
+                    <property name="orientation">
+diff --git a/tests/qt_ui_scenarios.py b/tests/qt_ui_scenarios.py
+index bb5e90e..45ad937 100644
+--- a/tests/qt_ui_scenarios.py
++++ b/tests/qt_ui_scenarios.py
+@@ -328,7 +328,10 @@ class WindowTests(unittest.TestCase):
+         w.enable_actuator_controls()
+         QtTest.QTest.qWait(250)
+         shorter, longer = w.ui.reverse_extra_protocol_button, w.ui.forward_extra_protocol_button
+-        for button in (shorter, longer):
++        reset = w.ui.reset_extra_protocol_button
++        self.assertEqual(reset.text(), "Reset")
++        self.assertGreater(reset.geometry().left(), longer.geometry().right())
++        for button in (shorter, longer, reset):
+             self.assertTrue(button.isVisible())
+             self.assertTrue(button.isEnabled())
+             self.assertFalse(button.autoRepeat(), "One tap must be one step")
+@@ -344,6 +347,20 @@ class WindowTests(unittest.TestCase):
+             self.assertEqual(w.arduino.commands, [command, "S"], "Refresh the reading after the step")
+             w.enable_actuator_controls()
+             QtTest.QTest.qWait(250)
++        w.arduino.commands.clear()
++        QtTest.QTest.mouseClick(reset, QtCore.Qt.LeftButton)
++        self.assertEqual(w.arduino.commands, ["F0"])
++        for interval in (3000, kneespa.LEG_LENGTH_RESET_TRAVEL_MS):
++            w.set_done()
++            QtTest.QTest.qWait(250)
++            self.assertFalse(reset.isEnabled() or longer.isEnabled() or shorter.isEnabled())
++            self.assertFalse(w.start_protocol())
++            phase = w._pending_actions["leg_reset"]
++            self.assertEqual(phase.interval(), interval)
++            phase.timeout.emit()
++        self.assertEqual(w.arduino.commands, ["F0", "FR"])
++        QtTest.QTest.qWait(250)
++        self.assertTrue(reset.isEnabled())
+         # The run zeroes the load cell at Start, so Start waits for the step
+         # (and its reading) to finish rather than taring a moving leg.
+         QtTest.QTest.mouseClick(longer, QtCore.Qt.LeftButton)
+@@ -352,8 +369,10 @@ class WindowTests(unittest.TestCase):
+         QtTest.QTest.qWait(delay + 100)
+         self.assertEqual(w.arduino.commands[-1], "S")
+         self.start()
+-        self.assertFalse(longer.isEnabled() or shorter.isEnabled(), "No leg-length steps during a protocol")
++        self.assertFalse(any(button.isEnabled() for button in (shorter, longer, reset)))
+         w.arduino.commands.clear()
++        QtTest.QTest.mouseClick(reset, QtCore.Qt.LeftButton)
++        self.assertNotIn("F0", w.arduino.commands)
+         QtTest.QTest.mouseClick(longer, QtCore.Qt.LeftButton)
+         QtTest.QTest.qWait(delay + 100)
+         self.assertNotIn("F+", w.arduino.commands)
+@@ -688,7 +707,8 @@ class WindowTests(unittest.TestCase):
+ 
+     def test_timer_dialog_visibility_and_display(self):
+         self.login()
+-        self.start()
++        worker = self.start()
++        self.assertEqual(worker.duration, 660)
+         w = self.window
+         w.ui.show_timer_button.setChecked(True)
+         self.assertTrue(w.timer_dialog.isVisible())
+@@ -731,7 +751,7 @@ class WindowTests(unittest.TestCase):
+             w.ui.show_timer_button.setChecked(False)
+         lines = output.getvalue().splitlines()
+         self.assertIn("TimerDialog: Close requested (by window system: False)", lines)
+-        self.assertEqual(lines.count("TimerDialog: Dialog hidden (Time Remaining: 12:00)"), 2)
++        self.assertEqual(lines.count("TimerDialog: Dialog hidden (Time Remaining: 11:00)"), 2)
+ 
+     def test_invalid_configuration_blocks_reset_start_and_control_enabling(self):
+         self.login()
+@@ -1145,23 +1165,27 @@ class PressureWorkflowTests(unittest.TestCase):
+ 
+     def test_idle_timer_previews_duration_without_counting_down(self):
+         w = self.window
+-        w.time_edit.display(12)
++        self.assertEqual(w.time_edit.value(), 11)
+         w.show_home_page()
+         w.show_main_page()
+-        self.assertEqual(w.timer_dialog.time_label.text(), "12:00")
++        self.assertEqual(w.timer_dialog.time_label.text(), "11:00")
+         self.assertFalse(w.protocol_timer.isActive())
+         with patch.object(kneespa.time, "monotonic", return_value=9999):
+             w.update_protocol_time()
+-            self.assertEqual(w.timer_dialog.time_label.text(), "12:00")
++            self.assertEqual(w.timer_dialog.time_label.text(), "11:00")
+         w.increase_time_value(None)
+-        self.assertEqual(w.timer_dialog.time_label.text(), "13:00")
+-        w.protocol_duration = 13 * 60
++        self.assertEqual(w.timer_dialog.time_label.text(), "12:00")
++        w.protocol_duration = 12 * 60
+         w.protocol_start_time = 100
+         with patch.object(kneespa.time, "monotonic", return_value=110):
+             w.ui.show_timer_button.setChecked(False)
+             w.ui.show_timer_button.setChecked(True)
+-            self.assertEqual(w.timer_dialog.time_label.text(), "12:50")
++            self.assertEqual(w.timer_dialog.time_label.text(), "11:50")
+             self.assertTrue(w.protocol_timer.isActive())
++        w.time_edit.display(0)
++        self.assertEqual(w._selected_protocol_minutes(), 11)
++        with patch.object(w, "time_edit", None):
++            self.assertEqual(w._selected_protocol_minutes(), 11)
+ 
+ 
+ class CalibrationPageTests(unittest.TestCase):
