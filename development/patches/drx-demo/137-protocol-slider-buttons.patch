@@ -1,0 +1,170 @@
+diff --git a/main/kneespa.py b/main/kneespa.py
+index fc891ff7f680915b9e1d8f8514e71f6afacc20f2..04443d4635f7f32bfd26735d35f3d5036f0c1195 100644
+--- a/main/kneespa.py
++++ b/main/kneespa.py
+@@ -785,18 +785,21 @@ class KneeSpa(QMainWindow):
+                 self.max_pressure_edit.setSingleStep(5)
+                 self.max_pressure_edit.setValue(40)  # Default 40 lbs
+                 self.max_pressure_edit.valueChanged.connect(self.on_pressure_changed)
++                self._add_protocol_steps(self.max_pressure_edit)
+
+             if self.max_left_edit:
+                 self.max_left_edit.setRange(0, 20)
+                 self.max_left_edit.setSingleStep(5)
+                 self.max_left_edit.setValue(10)  # Default 10 degrees
+                 self.max_left_edit.valueChanged.connect(self.on_left_angle_changed)
++                self._add_protocol_steps(self.max_left_edit)
+
+             if self.max_right_edit:
+                 self.max_right_edit.setRange(0, 20)
+                 self.max_right_edit.setSingleStep(5)
+                 self.max_right_edit.setValue(10)  # Default 10 degrees
+                 self.max_right_edit.valueChanged.connect(self.on_right_angle_changed)
++                self._add_protocol_steps(self.max_right_edit)
+
+             # Remember the current slider values so a cancelled mid-protocol
+             # change can be rolled back (setValue(None) would raise otherwise)
+@@ -824,6 +827,47 @@ class KneeSpa(QMainWindow):
+              f"Failed to initialize protocol controls: {str(e)}"
+             )
+
++    @staticmethod
++    def _add_protocol_steps(slider: "QtWidgets.QSlider") -> None:
++        """Keep the tick scale and track together between two single-step buttons."""
++        scale = slider.parentWidget()
++        group = scale.parentWidget()
++        scale.layout().setContentsMargins(0, 0, 0, 0)
++        # Let the scale and track shrink equally on the 1360 px clinic displays.
++        scale.setMinimumWidth(0)
++        slider.setMinimumWidth(0)
++        scale.findChild(QtWidgets.QLabel, slider.objectName() + "_label").setMinimumWidth(0)
++        row = QtWidgets.QHBoxLayout(group)
++        row.setContentsMargins(16, 0, 20, 8)
++        row.setSpacing(8)
++
++        def make_button(symbol: str, verb: str, action: int) -> "QtWidgets.QPushButton":
++            button = QtWidgets.QPushButton(symbol, group)
++            button.setObjectName(f"{slider.objectName()}_{verb.lower()}")
++            button.setAccessibleName(f"{verb} {group.title()}")
++            button.setProperty("variant", "step")
++
++            def step() -> None:
++                if slider.isEnabled():
++                    slider.triggerAction(action)
++
++            button.clicked.connect(step)
++            return button
++
++        minus = make_button("−", "Decrease", slider.SliderSingleStepSub)
++        plus = make_button("+", "Increase", slider.SliderSingleStepAdd)
++        row.addWidget(minus, 0, Qt.AlignBottom)
++        row.addWidget(scale, 1, Qt.AlignBottom)
++        row.addWidget(plus, 0, Qt.AlignBottom)
++
++        def update_limits() -> None:
++            # The confirmation handler can restore the previous value with signals blocked.
++            minus.setEnabled(slider.value() > slider.minimum())
++            plus.setEnabled(slider.value() < slider.maximum())
++
++        slider.valueChanged.connect(update_limits)
++        update_limits()
++
+     def on_pressure_changed(self, value):
+         """Handle pressure slider value changes."""
+         if not self._confirm_mid_protocol_change():
+diff --git a/tests/qt_ui_scenarios.py b/tests/qt_ui_scenarios.py
+index 45ad937ad9333ed8a1fc2f04b26468c23fabdeb8..c21a2f2700abbf29e3fd5cc9133435e91fa6a390 100644
+--- a/tests/qt_ui_scenarios.py
++++ b/tests/qt_ui_scenarios.py
+@@ -319,6 +319,78 @@ class WindowTests(unittest.TestCase):
+             self.assertEqual(w.ui.axial_flexion_pressure_label.text(), str(w.ui.axial_flexion_pressure_slider.value())+" lb")
+         self.assertEqual(w.arduino.commands, [])
+
++    def test_protocol_slider_buttons(self) -> None:
++        """The buttons flank each track and use its step without issuing motion."""
++        self.login()
++        w = self.window
++        w.resize(1360, 768)
++        w.show_main_page()
++        QtWidgets.QApplication.processEvents()
++        w.arduino.commands.clear()
++        sliders = (w.max_pressure_edit, w.max_left_edit, w.max_right_edit)
++        for slider in sliders:
++            with self.subTest(slider=slider.objectName()):
++                group = slider.parentWidget().parentWidget()
++                name = slider.objectName()
++                minus = w.findChild(QtWidgets.QPushButton, name + "_decrease")
++                plus = w.findChild(QtWidgets.QPushButton, name + "_increase")
++                track = QtCore.QRect(slider.mapTo(group, QtCore.QPoint()), slider.size())
++                ticks = w.findChild(QtWidgets.QLabel, name + "_label")
++                self.assertEqual(ticks.mapTo(group, QtCore.QPoint()).x(), track.left())
++                self.assertEqual(ticks.width(), track.width())
++                for button, text in ((minus, "−"), (plus, "+")):
++                    self.assertTrue(button.isVisible())
++                    self.assertEqual(button.text(), text)
++                    self.assertFalse(button.autoRepeat())
++                    self.assertTrue(group.rect().contains(button.geometry()))
++                    self.assertGreaterEqual(min(button.width(), button.height()), 48)
++                    offset = button.geometry().center().y() - track.center().y()
++                    self.assertLessEqual(abs(offset), 3)
++                self.assertLess(minus.geometry().right(), track.left())
++                self.assertGreater(plus.geometry().left(), track.right())
++                self.assertLess(plus.mapTo(w, plus.rect().topRight()).x(), w.width() - 8)
++
++                before = [s.value() for s in sliders]
++                initial = slider.value()
++                QtTest.QTest.mouseClick(minus, QtCore.Qt.LeftButton)
++                self.assertEqual(slider.value(), initial - slider.singleStep())
++                QtTest.QTest.mouseClick(plus, QtCore.Qt.LeftButton)
++                self.assertEqual([s.value() for s in sliders], before)
++                slider.setEnabled(False)
++                plus.click()
++                self.assertEqual(slider.value(), initial)
++                slider.setEnabled(True)
++                slider.setValue(slider.maximum() - 1)
++                plus.click()
++                self.assertEqual(slider.value(), slider.maximum())
++                self.assertFalse(plus.isEnabled())
++                slider.setValue(slider.minimum() + 1)
++                minus.click()
++                self.assertEqual(slider.value(), slider.minimum())
++                self.assertFalse(minus.isEnabled())
++                slider.setValue(initial)
++        self.assertEqual(w.arduino.commands, [])
++
++    def test_protocol_slider_buttons_during_treatment(self) -> None:
++        """Cancelled changes roll back, accepted changes use the existing worker path."""
++        self.login()
++        w = self.window
++        worker = self.start()
++        sliders = (w.max_pressure_edit, w.max_left_edit, w.max_right_edit)
++        buttons = [w.findChild(QtWidgets.QPushButton, s.objectName() + "_increase")
++                   for s in sliders]
++        MessageBox.response = MessageBox.Cancel
++        for button in buttons:
++            button.click()
++        self.assertEqual([s.value() for s in sliders], [40, 10, 10])
++        self.assertEqual((worker.max_pressure, worker.max_left, worker.max_right), (40, -10, 10))
++        self.assertFalse(w.mid_protocol_warning_shown)
++        MessageBox.response = MessageBox.Ok
++        for button in buttons:
++            button.click()
++        self.assertTrue(w.mid_protocol_warning_shown)
++        self.assertEqual((worker.max_pressure, worker.max_left, worker.max_right), (45, -15, 15))
++
+     def test_protocol_page_leg_length_steps(self):
+         self.login()
+         w = self.window
+diff --git a/tests/test_qt_ui.py b/tests/test_qt_ui.py
+index 11590090a068809236fdc5132b7f12e4aee4b412..fcc844b651894581007ab07c0052a210c1c40803 100644
+--- a/tests/test_qt_ui.py
++++ b/tests/test_qt_ui.py
+@@ -22,7 +22,7 @@ class IsolatedQtTests(unittest.TestCase):
+         print(output)
+
+     def test_window_workflows(self):
+-        self.run_group("WindowTests", 30)
++        self.run_group("WindowTests", 32)
+
+     def test_video_workflows(self):
+         self.run_group("VideoTests", 18)
